@@ -27,7 +27,7 @@ inject() {
   entry="$(cat)"
   [ -f "$file" ] || return 0
   grep -qF "$marker" "$file" && return 0
-  python3 - "$file" "$anchor" "$entry" <<'PY'
+  python3 - "$file" "$anchor" "$entry" <<'PY' || { echo "homelab-widget-install: skipped $(basename "$file") (anchor changed)" >&2; return 0; }
 import sys
 p, anchor, entry = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(p).read()
@@ -92,6 +92,31 @@ install_file "$SRC/settings/BarSecurityCard.qml" "$QS/guide/bar/modules/BarSecur
 if [ -f "$QS/guide/bar/modules/qmldir" ] && ! grep -q '^BarSecurityCard ' "$QS/guide/bar/modules/qmldir"; then
   echo 'BarSecurityCard 1.0 BarSecurityCard.qml' >> "$QS/guide/bar/modules/qmldir"; changed=1
 fi
+TAB="$QS/guide/bar/BarModulesTab.qml"
+if [ -f "$TAB" ] && grep -q 'component ModuleSlot' "$TAB"; then
+  # new chip-based layout (serpantinum >= 2026-12-01)
+  if ! grep -q 'BarSecurityCard' "$TAB"; then
+    if python3 - "$TAB" <<'PYTAB'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+m = re.search(r'(readonly property var configurableModules: \[)([^\]]*)\]', s)
+if not m: sys.exit("no configurableModules")
+ids = [x.strip() for x in m.group(2).split(",")]
+if '"security"' not in ids:
+    i = ids.index('"wifi"') + 1 if '"wifi"' in ids else len(ids)
+    ids.insert(i, '"security"')
+s = s[:m.start()] + m.group(1) + ", ".join(ids) + "]" + s[m.end():]
+anchor = '        ModuleSlot { moduleId: "media"'
+if anchor not in s: sys.exit("no media slot")
+slot = '        ModuleSlot { moduleId: "security"; stage: 9; sourceComponent: BarSecurityCard { tab: barModulesRoot } }\n'
+s = s.replace(anchor, slot + anchor, 1)
+open(p, "w").write(s)
+PYTAB
+    then changed=1
+    else echo "homelab-widget-install: skipped BarModulesTab.qml (layout changed)" >&2
+    fi
+  fi
+else
 inject "$QS/guide/bar/BarModulesTab.qml" "            sourceComponent: BarKeyboardCard { tab: barModulesRoot }
         }" 'BarSecurityCard' <<'EOF'
 
@@ -101,7 +126,31 @@ inject "$QS/guide/bar/BarModulesTab.qml" "            sourceComponent: BarKeyboa
             sourceComponent: BarSecurityCard { tab: barModulesRoot }
         }
 EOF
+fi
 
+# WindowRegistry.js: new SURFACES format (serpantinum >= 2026-12-01), old "let base" format as fallback
+if [ -f "$QS/WindowRegistry.js" ] && grep -qF 'var SURFACES = {' "$QS/WindowRegistry.js"; then
+inject "$QS/WindowRegistry.js" "var SURFACES = {" '"security": {' <<'EOF'
+    "security": {
+        id: "security",
+        aliases: ["lab", "homelab"],
+        host: "master",
+        comp: "security/SecurityPopup.qml",
+        barRelative: true,
+        draggable: false,
+        preservePosition: false,
+        exclusiveGroup: "popover",
+        w: 480,
+        h: 540,
+        pos: {
+            "top": { anchor: "top-right", mt: 52, mr: 4 },
+            "bottom": { anchor: "bottom-right", mb: 52, mr: 4 },
+            "left": { anchor: "bottom-left", ml: 52, mb: 4 },
+            "right": { anchor: "bottom-right", mr: 52, mb: 4 }
+        }
+    },
+EOF
+else
 inject "$QS/WindowRegistry.js" "let base = {" '"security": {' <<'EOF'
         "security": {
             w: 480, h: 540, comp: "security/SecurityPopup.qml",
@@ -113,6 +162,7 @@ inject "$QS/WindowRegistry.js" "let base = {" '"security": {' <<'EOF'
             }
         },
 EOF
+fi
 
 [ "$changed" = 1 ] && echo changed
 exit 0
