@@ -7,6 +7,10 @@ Modes (chosen automatically, re-checked every 30s):
              karma/MANA probe responders, BSSID spoofing with wrong security.
   scan     — no ALFA: NetworkManager's wifi scan on the Intel card. Detects
              evil twins only (deauth frames aren't visible in managed mode).
+  blue     — no ALFA but `blue-mode on` (flag file $XDG_RUNTIME_DIR/homelab-blue-mode,
+             Intel card released by NetworkManager): monitor mode on the Intel
+             card ("blue_iface") instead. Full detection, but the laptop has no
+             Wi-Fi until `blue-mode off`. The ALFA always wins if it is plugged in.
 
 Alerts are appended to ~/.local/state/homelab/alerts.jsonl (shared with the
 Lab Security bar pill and the homelab MCP server); high severity also raises a
@@ -37,9 +41,12 @@ CONF_FILE = HOME / ".config/rogue-ap-detector/config.json"
 STATE_DIR = HOME / ".local/state/homelab"
 ALERTS_FILE = STATE_DIR / "alerts.jsonl"
 STATUS_FILE = STATE_DIR / "detector.json"
+# runtime dir = tmpfs, so a reboot always clears blue mode (NM re-manages the Intel card at boot)
+BLUE_FLAG = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "homelab-blue-mode"
 
 DEFAULT_CONF = {
     "iface": "wlalfa",
+    "blue_iface": "wlan1",          # Intel card, used for monitor only while `blue-mode on`
     "protected_ssids": [],          # empty = protect the network you are connected to (set on first run)
     # ssid -> {bssid: {"chan": int, "security": "WPA2"}}; learned via --learn / first start
     "known": {},
@@ -53,6 +60,9 @@ DEFAULT_CONF = {
     "karma_window": 60,
     "karma_ssids": 5,              # distinct SSIDs answered by one BSSID = karma/MANA
     "cooldown": 600,               # seconds before repeating the same alert
+    "deauth_other_cooldown": 86400,  # neighbour AP kicking its own clients: at most once a day per AP
+    "spoof_rssi_db": 12,           # deauth "from" an AP this many dB off its beacons = forged
+    "spoof_seq_gap": 300,          # mgmt sequence jump vs the AP's own recent frames = forged
     "tshark_recycle": 1800,        # restart tshark this often (s) to keep memory flat
     "notify": True,
 }
@@ -60,7 +70,8 @@ DEFAULT_CONF = {
 SUBTYPE = {0x0008: "beacon", 0x0005: "probe_resp", 0x000c: "deauth", 0x000a: "disassoc"}
 FIELDS = ["frame.time_epoch", "wlan.fc.type_subtype", "wlan.bssid", "wlan.ta", "wlan.ra",
           "wlan.ssid", "wlan.ds.current_channel", "wlan_radio.channel", "radiotap.dbm_antsignal",
-          "wlan.fixed.capabilities.privacy", "wlan.rsn.akms.type", "wlan.fixed.reason_code"]
+          "wlan.fixed.capabilities.privacy", "wlan.rsn.akms.type", "wlan.fixed.reason_code",
+          "wlan.seq", "wlan.fc.retry"]
 BPF = ("type mgt subtype beacon or type mgt subtype probe-resp or "
        "type mgt subtype deauth or type mgt subtype disassoc")
 
@@ -188,10 +199,10 @@ class Alerter:
         self.last = {}
         self.emitted = []
 
-    def __call__(self, kind, key, severity, msg, **extra):
+    def __call__(self, kind, key, severity, msg, cooldown=None, **extra):
         now = time.time()
         k = (kind, key)
-        if now - self.last.get(k, 0) < self.conf["cooldown"]:
+        if now - self.last.get(k, 0) < (self.conf["cooldown"] if cooldown is None else cooldown):
             return
         self.last[k] = now
         rec = {"ts": int(now), "severity": severity, "msg": msg, "source": "rogue-ap", "kind": kind, **extra}
@@ -218,6 +229,9 @@ class Rules:
         self.karma = collections.defaultdict(dict)                 # bssid -> {ssid: ts}
         self.seen_bssids = set()
         self.frames = 0
+        self.ap_rssi = collections.defaultdict(lambda: collections.deque(maxlen=30))  # bssid -> beacon dBm
+        self.ap_seq = {}           # ta -> (ts, seq) of its last non-beacon mgmt frame (probe-resp/deauth)
+        self.last_deauth = {}      # ta -> (seq, ra): drop retransmissions of the same frame
 
     def _sec(self, privacy: str, akm: str) -> str:
         if privacy not in ("1", "True", "true"):
@@ -235,6 +249,11 @@ class Rules:
             del self.karma[b]
         for k in [k for k, q in self.deauth.items() if not q or now - q[-1] > self.conf["deauth_window"]]:
             del self.deauth[k]
+        for k in [k for k, (t, _) in self.ap_seq.items() if now - t > 300]:
+            del self.ap_seq[k]
+            self.last_deauth.pop(k, None)
+        if len(self.ap_rssi) > 5000:
+            self.ap_rssi.clear()
 
     def frame(self, f: dict):
         self.frames += 1
@@ -249,6 +268,13 @@ class Rules:
         if not bssid:
             return
         self.seen_bssids.add(bssid)
+        if f["ta"] in ("", bssid):
+            try:
+                self.ap_rssi[bssid].append(int(f["signal"]))
+            except (TypeError, ValueError):
+                pass
+            if f["kind"] == "probe_resp" and f.get("seq"):
+                self.ap_seq[bssid] = (f["ts"], int(f["seq"]))
         sec = self._sec(f["privacy"], f["akm"])
         chan = f["ds_chan"] or f["radio_chan"]
 
@@ -290,28 +316,80 @@ class Rules:
                            f"({', '.join(list(seen)[:5])}…) in {self.conf['karma_window']}s",
                            bssid=bssid, ssids=list(seen))
 
+    def _forged(self, f) -> str | None:
+        """Is a deauth that claims to come from an AP really from that AP?
+        Returns a reason string if it looks forged, None if it looks genuine,
+        "unknown" if we have nothing to compare against (no beacons heard)."""
+        ta = f["ta"]
+        rs = sorted(self.ap_rssi.get(ta) or [])
+        if len(rs) < 5:
+            return "unknown"
+        why = []
+        try:
+            med, sig = rs[len(rs) // 2], int(f["signal"])
+            if abs(sig - med) >= self.conf["spoof_rssi_db"]:
+                why.append(f"signal {sig} dBm vs AP beacons {med} dBm")
+        except (TypeError, ValueError):
+            pass
+        last = self.ap_seq.get(ta)
+        # only compare within one channel dwell: while hopping we miss frames and the counter moves on
+        if last and f.get("seq") and f["ts"] - last[0] < 1.0:
+            gap = (int(f["seq"]) - last[1]) % 4096
+            if self.conf["spoof_seq_gap"] < gap < 4096 - 50:
+                why.append(f"sequence jump {last[1]}->{f['seq']}")
+        return ", ".join(why) or None
+
     def _deauth(self, f):
         now, win = f["ts"], self.conf["deauth_window"]
-        parties = {f["bssid"], f["ta"], f["ra"]} - {"", None}
+        ta, ra = f["ta"], f["ra"]
+        # a retransmission (retry bit, same seq to the same receiver) is the same deauth, not a new one
+        if f.get("seq"):
+            if f.get("retry") and self.last_deauth.get(ta) == (f["seq"], ra):
+                return
+            self.last_deauth[ta] = (f["seq"], ra)
+        parties = {f["bssid"], ta, ra} - {"", None}
         targeted = parties & self.known_bssids
-        key = next(iter(targeted)) if targeted else (f["bssid"] or f["ta"])
+        key = next(iter(targeted)) if targeted else (f["bssid"] or ta)
         if not key:
             return
+        from_ap = ta == (f["bssid"] or ta)          # transmitted "by" the AP rather than a client
+        forged = self._forged(f) if from_ap else "unknown"
+        if from_ap and f.get("seq"):
+            if not forged:                          # only genuine frames advance the AP's own counter
+                self.ap_seq[ta] = (now, int(f["seq"]))
         q = self.deauth[key]
         q.append(now)
         while q and now - q[0] > win:
             q.popleft()
         what = "Deauth" if f["kind"] == "deauth" else "Disassoc"
+        broadcast = ra == "ff:ff:ff:ff:ff:ff"
+        victim = "all clients (broadcast)" if broadcast or not ra else ra
         if targeted and len(q) >= self.conf["deauth_threshold"]:
             ssid = next((s for s, d in self.known.items() if key in d), "your network")
-            victim = f["ra"] if f["ra"] and f["ra"] != "ff:ff:ff:ff:ff:ff" else "all clients (broadcast)"
+            if from_ap and forged is None and not broadcast:
+                # your own router dropping one client (stale/roaming phone): note it, don't alarm
+                self.alert("deauth_router", key, "medium",
+                           f"{ssid} router disconnected {victim} {len(q)}x in {win}s, reason {f['reason'] or '?'} "
+                           "(frames match the router — not an attack)",
+                           cooldown=self.conf["deauth_other_cooldown"] // 4,
+                           bssid=key, count=len(q), target=victim, reason=f["reason"])
+                return
+            proof = "" if forged in (None, "unknown") else f" — forged: {forged}"
             self.alert("deauth", key, "high",
-                       f"{what} attack on {ssid}: {len(q)} frames in {win}s, target {victim}, reason {f['reason'] or '?'}",
-                       bssid=key, count=len(q), target=victim, reason=f["reason"])
+                       f"{what} attack on {ssid}: {len(q)} frames in {win}s, target {victim}, reason {f['reason'] or '?'}{proof}",
+                       bssid=key, count=len(q), target=victim, reason=f["reason"], forged=forged)
         elif not targeted and len(q) >= self.conf["deauth_flood_threshold"]:
-            self.alert("deauth_other", key, "medium",
-                       f"{what} flood nearby against {key}: {len(q)} frames in {win}s (not your network)",
-                       bssid=key, count=len(q))
+            if from_ap and forged is None:
+                self.alert("deauth_other", key, "medium",
+                           f"{what} flood nearby from {key} to {victim}: {len(q)} frames in {win}s "
+                           "(sent by that AP itself — misbehaving neighbour router, not an attack)",
+                           cooldown=self.conf["deauth_other_cooldown"],
+                           bssid=key, count=len(q), target=victim, forged=None)
+            else:
+                proof = "" if forged in (None, "unknown") else f" — forged: {forged}"
+                self.alert("deauth_other", key, "medium",
+                           f"{what} flood nearby against {key}: {len(q)} frames in {win}s (not your network){proof}",
+                           bssid=key, count=len(q), target=victim, forged=forged)
 
 
 # ------------------------------------------------------------------ tshark feed
@@ -336,7 +414,8 @@ def parse_line(line: str) -> dict | None:
         ssid = ""
     return {"ts": float(p[0] or time.time()), "kind": kind, "bssid": p[2].lower(), "ta": p[3].lower(),
             "ra": p[4].lower(), "ssid": ssid, "ds_chan": p[6], "radio_chan": p[7],
-            "signal": p[8], "privacy": p[9], "akm": p[10], "reason": p[11]}
+            "signal": p[8], "privacy": p[9], "akm": p[10], "reason": p[11],
+            "seq": p[12], "retry": p[13] in ("1", "True", "true")}
 
 
 class Monitor:
@@ -347,8 +426,24 @@ class Monitor:
         self.channels = list(conf["channels_24"]) + list(conf["channels_5"])
         self.priority = {int(v["chan"]) for d in conf["known"].values() for v in d.values() if v.get("chan")}
 
+    def pick(self):
+        """Which adapter to monitor on right now: the ALFA, else the Intel card in blue mode."""
+        alfa, blue = self.conf["iface"], self.conf.get("blue_iface")
+        if Path(f"/sys/class/net/{alfa}").exists():
+            return alfa
+        if blue and BLUE_FLAG.exists() and Path(f"/sys/class/net/{blue}").exists():
+            return blue
+        return None
+
     def available(self) -> bool:
-        return Path(f"/sys/class/net/{self.iface}").exists()
+        """Select an adapter (sets self.iface); False if none is usable."""
+        iface = self.pick()
+        if iface:
+            self.iface = iface
+        return iface is not None
+
+    def still_valid(self) -> bool:
+        return self.pick() == self.iface
 
     def set_mode(self, mode) -> bool:
         cmds = [["ip", "link", "set", self.iface, "down"],
@@ -367,6 +462,9 @@ class Monitor:
         while running and proc.poll() is None:
             for ch in self.channels:
                 if not running or proc.poll() is not None:
+                    return
+                if not self.still_valid():   # blue-mode off / ALFA plugged in: hand back
+                    proc.terminate()
                     return
                 if ch in bad:
                     continue
@@ -388,11 +486,13 @@ class Monitor:
     def run(self, status):
         if not self.set_mode("monitor"):
             return False
-        log(f"monitor mode on {self.iface}; hopping {len(self.channels)} channels (priority {sorted(self.priority)})")
-        status.update(mode="monitor", iface=self.iface)
+        blue = self.iface != self.conf["iface"]
+        log(f"monitor mode on {self.iface}{' (blue mode, Intel)' if blue else ''}; "
+            f"hopping {len(self.channels)} channels (priority {sorted(self.priority)})")
+        status.update(mode="blue" if blue else "monitor", iface=self.iface)
         fails = 0
         try:
-            while running and self.available():
+            while running and self.still_valid():
                 # tshark's memory creeps up the longer it runs, so recycle it on a
                 # timer; detection state lives in self.rules and is kept.
                 recycle = float(load_conf().get("tshark_recycle", DEFAULT_CONF["tshark_recycle"]))
@@ -419,7 +519,7 @@ class Monitor:
                 ran = time.time() - started
                 self.proc = None
                 self.rules.prune()
-                if not running:
+                if not running or not self.still_valid():
                     break
                 if ran >= recycle - 1:
                     fails = 0
@@ -435,21 +535,23 @@ class Monitor:
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
             self.proc = None
-            if self.available():
+            if Path(f"/sys/class/net/{self.iface}").exists():
                 self.set_mode("managed")
+                if blue:
+                    log(f"{self.iface} back to managed (blue mode off)")
         return True
 
 
 def scan_mode(conf, rules, status):
     """Fallback without the ALFA: run the evil-twin rules on NM scan results."""
-    status.update(mode="scan", iface="wlan0 (NetworkManager)", channel=None)
+    status.update(mode="scan", iface="Intel (NetworkManager)", channel=None)
     for ap in nm_scan(rescan=True):
         rules.frame({"ts": time.time(), "kind": "beacon", "bssid": ap["bssid"], "ta": "", "ra": "",
                      "ssid": ap["ssid"], "ds_chan": str(ap["chan"]), "radio_chan": str(ap["chan"]),
                      "signal": f"{ap['signal']}%", "privacy": "0" if ap["security"] == "OPEN" else "1",
                      "akm": "" if ap["security"] in ("OPEN", "WEP") else
                             {"WPA3": "8", "ENTERPRISE": "1"}.get(ap["security"], "2"),
-                     "reason": ""})
+                     "reason": "", "seq": "", "retry": False})
 
 
 # ------------------------------------------------------------------ status
@@ -513,8 +615,18 @@ def selftest():
         # unrelated network: no alert
         L(t, "0x0008", "0e:11:22:33:44:66", "0e:11:22:33:44:66", "ff:ff:ff:ff:ff:ff", hexs("Neighbor-WiFi"), 1, 1, -70, 1, 2, ""),
     ]
-    # deauth burst against the router (aireplay-style, reason 7)
-    lines += [L(t + i * 0.1, "0x000c", "02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:01", "ff:ff:ff:ff:ff:ff", "", 44, 44, -40, "", "", 7) for i in range(12)]
+    # more beacons so the router has an RSSI baseline (-55 dBm)
+    lines += [L(t, "0x0008", "02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:01", "ff:ff:ff:ff:ff:ff", hexs("HomeNet-Test"), 44, 44, -55, 1, 2, "")] * 6
+    # router genuinely kicking one stale phone: 4 deauths x (1 + 3 retries) — must stay quiet
+    lines += [L(t + i * 0.01, "0x000c", "02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:01", "02:77:00:00:00:01", "", 44, 44, -56, "", "", 6,
+                100 + i // 4, i % 4 != 0) for i in range(16)]
+    # neighbour AP spamming its own absent client: genuine flood -> one medium, then daily cooldown
+    lines += [L(t, "0x0008", "0e:11:22:33:44:77", "0e:11:22:33:44:77", "ff:ff:ff:ff:ff:ff", hexs("Other-WiFi"), 161, 161, -76, 1, 2, "")] * 6
+    lines += [L(t + 1 + i * 0.005, "0x000c", "0e:11:22:33:44:77", "0e:11:22:33:44:77", "02:88:00:00:00:02", "", 161, 161, -77, "", "", 7,
+                (500 + i) % 4096, False) for i in range(70)]
+    # forged unicast deauth burst against the router (attacker at -30 dBm, own seq counter)
+    lines += [L(t + 2 + i * 0.1, "0x000c", "02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:01", "02:77:00:00:00:03", "", 44, 44, -30, "", "", 7,
+                3000 + i, False) for i in range(12)]
     # karma: one BSSID answering 6 different SSIDs
     lines += [L(t + i, "0x0005", "02:11:22:33:44:55", "02:11:22:33:44:55", "aa:bb:cc:dd:ee:ff", hexs(s), 6, 6, -45, 0, "", "")
               for i, s in enumerate(["Starbucks", "attwifi", "xfinitywifi", "HomeNet", "Airport_Free", "Hilton"])]
@@ -525,8 +637,8 @@ def selftest():
         if f:
             rules.frame(f)
     kinds = [a["kind"] for a in alert.emitted]
-    expect = ["evil_twin", "bssid_spoof", "deauth", "karma"]
-    ok = kinds == expect
+    expect = ["evil_twin", "bssid_spoof", "deauth_other", "deauth", "karma"]
+    ok = kinds == expect and "forged" in alert.emitted[3]["msg"] and "neighbour" in alert.emitted[2]["msg"]
     print(f"\nselftest: {'PASS' if ok else 'FAIL'} — got {kinds}, expected {expect}")
     return 0 if ok else 1
 
@@ -563,16 +675,18 @@ def main():
                 _sleep(60, status)
         else:
             scan_mode(conf, rules, status)
-            _sleep(30, status)
+            _sleep(30, status, wake=mon.pick)   # wake early on `blue-mode on` / ALFA plug-in
     status.update(mode="stopped")
     status._last = 0
     status.update(mode="stopped")
 
 
-def _sleep(sec, status):
+def _sleep(sec, status, wake=None):
     end = time.time() + sec
     while running and time.time() < end:
         status.update()
+        if wake and wake():
+            return
         time.sleep(1)
 
 

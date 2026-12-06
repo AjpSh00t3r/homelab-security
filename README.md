@@ -138,6 +138,24 @@ notifications are masked the same way; and serpantinum's Wi-Fi module hides the
 network name. `alerts.jsonl` always keeps the real values. Things outside this
 kit (terminal output, other apps) still show real names — keep them off-screen.
 
+## Blue mode (sensor card is busy elsewhere)
+
+```bash
+blue-mode on       # Intel card leaves NetworkManager → detector monitors on it
+blue-mode status
+blue-mode off      # card back to managed, Wi-Fi reconnects
+```
+
+For when the sensor adapter is plugged into something else (e.g. the attacking
+phone in a red-vs-blue demo). The detector switches to monitor mode + channel
+hopping on the built-in card (`blue_iface` in the config, default `wlan1`), so
+it still catches evil twins, deauths and karma. **The laptop has no Wi-Fi while
+blue mode is on.** A concurrent monitor interface next to the normal connection
+doesn't work on Intel cards: the firmware only passes your own network's
+traffic (no beacons or management frames from anything else). The sensor
+adapter always takes priority when it's plugged in. The flag lives in
+`$XDG_RUNTIME_DIR`, so a reboot always ends blue mode.
+
 ## Install
 
 ```bash

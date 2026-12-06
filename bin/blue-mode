@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# blue-mode — lend the laptop's Intel Wi-Fi card to the rogue-AP detector as a
+# monitor-mode sensor (for when the ALFA is busy elsewhere, e.g. on the NetHunter phone).
+#
+#   blue-mode on      NetworkManager lets go of the Intel card, detector puts it in
+#                     monitor mode + channel hopping. THE LAPTOP HAS NO WI-FI while on.
+#   blue-mode off     detector hands the card back, NetworkManager reconnects.
+#   blue-mode status
+#
+# The flag lives in $XDG_RUNTIME_DIR, so a reboot always ends blue mode.
+set -u
+IFACE=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/rogue-ap-detector/config.json"))).get("blue_iface","wlan1"))' 2>/dev/null || echo wlan1)
+ALFA=wlalfa
+RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+FLAG=$RUN/homelab-blue-mode
+STATUS=$HOME/.local/state/homelab/detector.json
+
+det() { python3 -c "import json;d=json.load(open('$STATUS'));print(d.get('$1') or '')" 2>/dev/null; }
+iftype() { iw dev "$IFACE" info 2>/dev/null | awk '/type/{print $2}'; }
+wait_for() { # $1 seconds, $2.. condition command
+  local n=$1; shift
+  for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1
+}
+
+case "${1:-status}" in
+on)
+  [ -e "$FLAG" ] && { echo "blue mode is already on"; exec "$0" status; }
+  if [ -e "/sys/class/net/$ALFA" ]; then
+    echo "The ALFA ($ALFA) is plugged into this laptop — the detector already has a"
+    echo "monitor card. Blue mode is for when the ALFA is on the phone. Not changing anything."
+    exit 1
+  fi
+  systemctl is-active -q rogue-ap-detector || { echo "!! rogue-ap-detector service isn't running"; exit 1; }
+  CONN=$(nmcli -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null)
+  echo ">> Intel card ($IFACE) leaving NetworkManager${CONN:+ (was on '$CONN')} — Wi-Fi goes down now."
+  echo "   Wireless adb / scrcpy to the phone will drop; record the phone screen on the phone."
+  nmcli device disconnect "$IFACE" >/dev/null 2>&1
+  nmcli device set "$IFACE" managed no || { echo "!! nmcli refused to release $IFACE"; exit 1; }
+  printf '%s\n' "$CONN" > "$FLAG"
+  if wait_for 40 sh -c "[ \"\$(python3 -c \"import json;print(json.load(open('$STATUS')).get('mode'))\" 2>/dev/null)\" = blue ]"; then
+    echo "OK  detector is monitoring on $IFACE (channel hopping). Turn off with: blue-mode off"
+  else
+    echo "!! detector didn't switch within 40s — check: journalctl -u rogue-ap-detector -n 30"
+    echo "   (undo with: blue-mode off)"
+    exit 1
+  fi
+  ;;
+off)
+  CONN=""
+  [ -e "$FLAG" ] && CONN=$(cat "$FLAG") && rm -f "$FLAG"
+  # the detector notices on its next channel hop and sets the card back to managed
+  wait_for 20 sh -c "[ \"\$(iw dev $IFACE info 2>/dev/null | awk '/type/{print \$2}')\" = managed ]" ||
+    echo "!! $IFACE still in '$(iftype)' mode — if the detector is stopped run: sudo iw dev $IFACE set type managed"
+  nmcli device set "$IFACE" managed yes
+  echo ">> reconnecting Wi-Fi${CONN:+ to '$CONN'}..."
+  if [ -n "$CONN" ]; then
+    wait_for 15 nmcli -w 20 connection up "$CONN" >/dev/null 2>&1
+  else
+    wait_for 15 nmcli -w 20 device connect "$IFACE" >/dev/null 2>&1
+  fi
+  if wait_for 20 sh -c "nmcli -t -f DEVICE,STATE device | grep -q '^$IFACE:connected$'"; then
+    echo "OK  Wi-Fi back: $(nmcli -g GENERAL.CONNECTION device show "$IFACE")"
+  else
+    echo "!! $IFACE not connected yet — check nmcli device status"
+  fi
+  ;;
+status)
+  echo "blue mode : $([ -e "$FLAG" ] && echo ON || echo off)"
+  echo "$IFACE     : $(iftype) ($(nmcli -t -f DEVICE,STATE device | awk -F: -v i="$IFACE" '$1==i{print $2}'))"
+  echo "ALFA      : $([ -e "/sys/class/net/$ALFA" ] && echo "plugged in ($ALFA)" || echo "not on this laptop")"
+  echo "detector  : $(systemctl is-active rogue-ap-detector) — mode $(det mode) on $(det iface), channel $(det channel), frames $(det frames)"
+  ;;
+*) echo "usage: blue-mode on|off|status"; exit 2 ;;
+esac
