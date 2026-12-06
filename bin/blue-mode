@@ -6,6 +6,7 @@
 #                     monitor mode + channel hopping. THE LAPTOP HAS NO WI-FI while on.
 #   blue-mode off     detector hands the card back, NetworkManager reconnects.
 #   blue-mode status
+#   blue-mode trust SSID  protect a lab network (re-run each session for a phone hotspot)
 #
 # The flag lives in $XDG_RUNTIME_DIR, so a reboot always ends blue mode.
 set -u
@@ -70,5 +71,34 @@ status)
   echo "ALFA      : $([ -e "/sys/class/net/$ALFA" ] && echo "plugged in ($ALFA)" || echo "not on this laptop")"
   echo "detector  : $(systemctl is-active rogue-ap-detector) — mode $(det mode) on $(det iface), channel $(det channel), frames $(det frames)"
   ;;
-*) echo "usage: blue-mode on|off|status"; exit 2 ;;
+trust)
+  # Protect a lab network (e.g. a phone hotspot whose MAC changes every session):
+  # replace its known BSSIDs with what the Intel card sees right now.
+  # Run BEFORE starting any attack, so a twin can't get itself trusted.
+  SSID=${2:-}; [ -n "$SSID" ] || { echo "usage: blue-mode trust <SSID>"; exit 2; }
+  [ -e "$FLAG" ] && { echo "!! run this with blue mode off (needs a normal Wi-Fi scan)"; exit 1; }
+  nmcli -t -f SSID,BSSID,CHAN,SECURITY dev wifi list --rescan yes | python3 -c '
+import json, os, sys
+ssid = sys.argv[1]
+conf_file = os.path.expanduser("~/.config/rogue-ap-detector/config.json")
+found = {}
+for line in sys.stdin:
+    p = line.rstrip("\n").replace("\\:", "\x00").split(":")
+    if len(p) >= 4 and p[0] == ssid:
+        found[p[1].replace("\x00", ":").lower()] = {"chan": int(p[2] or 0), "security": p[3].split()[0] if p[3] else "OPEN"}
+if not found:
+    sys.exit(f"!! {ssid!r} not in range - is it on (iPhone: Personal Hotspot screen open)?")
+if len(found) > 1:
+    print(f"!! {len(found)} BSSIDs broadcast {ssid!r}; trusting all - make sure no twin is running")
+conf = json.load(open(conf_file))
+if ssid not in conf["protected_ssids"]:
+    conf["protected_ssids"].append(ssid)
+conf.setdefault("known", {})[ssid] = found
+json.dump(conf, open(conf_file, "w"), indent=2); open(conf_file, "a").write("\n")
+for b, v in found.items():
+    print("OK  protecting %s: %s ch%s %s" % (ssid, b, v["chan"], v["security"]))
+print("    protected networks:", ", ".join(conf["protected_ssids"]))
+' "$SSID"
+  ;;
+*) echo "usage: blue-mode on|off|status|trust <SSID>"; exit 2 ;;
 esac

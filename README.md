@@ -144,6 +144,8 @@ kit (terminal output, other apps) still show real names — keep them off-screen
 blue-mode on       # Intel card leaves NetworkManager → detector monitors on it
 blue-mode status
 blue-mode off      # card back to managed, Wi-Fi reconnects
+blue-mode trust Lab-Hotspot   # protect a lab AP (phone hotspots change MAC every session:
+                              # re-run before each shoot, before any attack is running)
 ```
 
 For when the sensor adapter is plugged into something else (e.g. the attacking
