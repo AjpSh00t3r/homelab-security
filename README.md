@@ -129,6 +129,8 @@ registered and can be added from the widget picker.
 ```bash
 homelab-demo on    # mask SSIDs + MACs everywhere on screen
 homelab-demo off
+homelab-status --clear-alerts   # clear the pill/panel before a take; also resets the
+                                # detector's repeat timer so a re-run attack alerts again
 ```
 
 While on (`~/.config/homelab/demo-mode` exists): `homelab-status` (so the pill,
@@ -139,6 +141,11 @@ network name. `alerts.jsonl` always keeps the real values. Things outside this
 kit (terminal output, other apps) still show real names — keep them off-screen.
 
 ## Blue mode (sensor card is busy elsewhere)
+
+> **Experimental — doesn't work on Intel AX cards (tested on an AX201-class CNVi).**
+> In monitor mode the card stays on the channel it was last associated on:
+> `iw set channel` reports success but nothing else is received, so channel hopping
+> never happens. Use a second monitor-capable USB adapter as the sensor instead.
 
 ```bash
 blue-mode on       # Intel card leaves NetworkManager → detector monitors on it

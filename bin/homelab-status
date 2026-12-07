@@ -183,8 +183,23 @@ def wifi(rescan=False):
 
 
 # ---------------------------------------------------------------- alerts
+CLEARED_FILE = os.path.join(STATE_DIR, "alerts-cleared")   # `homelab-status --clear-alerts`
+
+
+def clear_alerts():
+    """Hide every alert so far from the pill/panel/MCP (alerts.jsonl keeps them all)."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(CLEARED_FILE, "w") as fh:
+        fh.write(f"{time.time():.3f}\n")
+
+
 def alerts(limit=5, max_age=24 * 3600):
     out = []
+    try:
+        with open(CLEARED_FILE) as fh:
+            cleared = float(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        cleared = 0
     try:
         with open(ALERTS_FILE) as fh:
             lines = fh.readlines()[-200:]
@@ -196,7 +211,7 @@ def alerts(limit=5, max_age=24 * 3600):
             a = json.loads(ln)
         except ValueError:
             continue
-        if now - float(a.get("ts", 0)) <= max_age:
+        if now - float(a.get("ts", 0)) <= max_age and float(a.get("ts", 0)) > cleared:
             out.append(a)
     return out[-limit:][::-1]
 
@@ -260,6 +275,10 @@ def demo_scrub(snap, all_ssids):
 
 
 def main():
+    if "--clear-alerts" in sys.argv:
+        clear_alerts()
+        print("alerts cleared (alerts.jsonl keeps the full history)")
+        return
     pretty = "--pretty" in sys.argv
     w = wifi(rescan="--rescan" in sys.argv)
     seen_ssids = {a["ssid"] for a in w["aps"]}

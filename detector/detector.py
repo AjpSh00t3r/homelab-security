@@ -42,6 +42,7 @@ STATE_DIR = HOME / ".local/state/homelab"
 ALERTS_FILE = STATE_DIR / "alerts.jsonl"
 STATUS_FILE = STATE_DIR / "detector.json"
 # runtime dir = tmpfs, so a reboot always clears blue mode (NM re-manages the Intel card at boot)
+CLEARED_FILE = STATE_DIR / "alerts-cleared"   # written by `homelab-status --clear-alerts`
 BLUE_FLAG = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "homelab-blue-mode"
 
 DEFAULT_CONF = {
@@ -63,6 +64,8 @@ DEFAULT_CONF = {
     "deauth_other_cooldown": 86400,  # neighbour AP kicking its own clients: at most once a day per AP
     "spoof_rssi_db": 12,           # deauth "from" an AP this many dB off its beacons = forged
     "spoof_seq_gap": 300,          # mgmt sequence jump vs the AP's own recent frames = forged
+    "scan_interval": 3,            # seconds between scans in scan mode (no ALFA)
+    "scan_settle": 5,              # wait after triggering a kernel scan before reading results
     "tshark_recycle": 1800,        # restart tshark this often (s) to keep memory flat
     "notify": True,
 }
@@ -201,6 +204,15 @@ class Alerter:
 
     def __call__(self, kind, key, severity, msg, cooldown=None, **extra):
         now = time.time()
+        # `homelab-status --clear-alerts` writes this file: forget cooldowns too, so a
+        # repeat of an already-reported attack alerts again (e.g. a second demo take)
+        try:
+            cleared = CLEARED_FILE.stat().st_mtime
+        except OSError:
+            cleared = 0
+        if cleared > getattr(self, "_cleared", 0):
+            self._cleared = cleared
+            self.last.clear()
         k = (kind, key)
         if now - self.last.get(k, 0) < (self.conf["cooldown"] if cooldown is None else cooldown):
             return
@@ -460,7 +472,18 @@ class Monitor:
         """Hop channels for as long as *this* tshark process lives (one hopper per spawn)."""
         bad = set()
         while running and proc.poll() is None:
-            for ch in self.channels:
+            # protected networks' channels come from the live rules, so networks added
+            # later (blue-mode trust) count too, and they are revisited every few hops
+            # (a deauth burst lasts seconds; one 1.5 s visit per full sweep can miss it)
+            self.priority = {int(v["chan"]) for d in self.rules.known.values()
+                             for v in d.values() if v.get("chan")}
+            others = [c for c in self.channels if c not in self.priority]
+            seq = []
+            for i, c in enumerate(others):
+                if i % 4 == 0:
+                    seq += sorted(self.priority)
+                seq.append(c)
+            for ch in seq:
                 if not running or proc.poll() is not None:
                     return
                 if not self.still_valid():   # blue-mode off / ALFA plugged in: hand back
@@ -545,6 +568,20 @@ class Monitor:
 def scan_mode(conf, rules, status):
     """Fallback without the ALFA: run the evil-twin rules on NM scan results."""
     status.update(mode="scan", iface="Intel (NetworkManager)", channel=None)
+    # NM refuses rescans from a system service, so its cache only refreshes every few
+    # minutes. Trigger a kernel scan ourselves (CAP_NET_ADMIN); NM sees the results.
+    iface = conf.get("blue_iface") or "wlan1"
+    # Most passes scan only the protected networks' channels (a few hundred ms), so a
+    # twin on the same channel shows up within seconds; every 4th pass sweeps everything.
+    scan_mode.n = getattr(scan_mode, "n", 0) + 1
+    chans = sorted({int(v["chan"]) for d in rules.known.values() for v in d.values() if v.get("chan")})
+    freqs = [str(2484 if c == 14 else 2407 + 5 * c if c < 14 else 5000 + 5 * c) for c in chans]
+    cmd = ["iw", "dev", iface, "scan", "trigger"]
+    quick = bool(freqs) and scan_mode.n % 4
+    if quick:
+        cmd += ["freq", *freqs]
+    if sh(cmd, timeout=5).returncode == 0:
+        time.sleep(conf.get("scan_settle_quick", 1.5) if quick else conf.get("scan_settle", 5))
     for ap in nm_scan(rescan=True):
         rules.frame({"ts": time.time(), "kind": "beacon", "bssid": ap["bssid"], "ta": "", "ra": "",
                      "ssid": ap["ssid"], "ds_chan": str(ap["chan"]), "radio_chan": str(ap["chan"]),
@@ -675,7 +712,8 @@ def main():
                 _sleep(60, status)
         else:
             scan_mode(conf, rules, status)
-            _sleep(30, status, wake=mon.pick)   # wake early on `blue-mode on` / ALFA plug-in
+            _sleep(float(load_conf().get("scan_interval", DEFAULT_CONF["scan_interval"])),
+                   status, wake=mon.pick)       # wake early on `blue-mode on` / ALFA plug-in
     status.update(mode="stopped")
     status._last = 0
     status.update(mode="stopped")
