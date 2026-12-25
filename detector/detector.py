@@ -47,7 +47,7 @@ BLUE_FLAG = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 
 DEFAULT_CONF = {
     "iface": "wlalfa",
-    "blue_iface": "wlan1",          # Intel card, used for monitor only while `blue-mode on`
+    "blue_iface": "wlan0",          # Intel card, used for monitor only while `blue-mode on`
     "protected_ssids": [],          # empty = protect the network you are connected to (set on first run)
     # ssid -> {bssid: {"chan": int, "security": "WPA2"}}; learned via --learn / first start
     "known": {},
@@ -144,6 +144,28 @@ def norm_sec(s: str) -> str:
 
 def oui4(bssid: str) -> str:
     return ":".join(bssid.split(":")[:4])
+
+
+_own = {"ts": 0.0, "macs": frozenset()}
+
+
+def own_macs() -> frozenset:
+    """MACs of this machine's own interfaces (refreshed every 60s, so a replugged ALFA
+    is picked up). Our own card can show up in scan results (e.g. NM listing the local
+    device, or a hostapd we run ourselves) and must never be flagged as an evil twin."""
+    now = time.time()
+    if now - _own["ts"] > 60:
+        macs = set()
+        for dev in Path("/sys/class/net").iterdir():
+            for f in ("address", "phys_port_id"):
+                try:
+                    m = (dev / f).read_text().strip().lower()
+                except OSError:
+                    continue
+                if re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", m) and m != "00:00:00:00:00:00":
+                    macs.add(m)
+        _own.update(ts=now, macs=frozenset(macs))
+    return _own["macs"]
 
 
 def learn(conf: dict, rescan=True) -> dict:
@@ -277,7 +299,7 @@ class Rules:
 
     def _ap_frame(self, f):
         bssid, ssid = f["bssid"], f["ssid"]
-        if not bssid:
+        if not bssid or bssid.lower() in own_macs():
             return
         self.seen_bssids.add(bssid)
         if f["ta"] in ("", bssid):
@@ -570,7 +592,7 @@ def scan_mode(conf, rules, status):
     status.update(mode="scan", iface="Intel (NetworkManager)", channel=None)
     # NM refuses rescans from a system service, so its cache only refreshes every few
     # minutes. Trigger a kernel scan ourselves (CAP_NET_ADMIN); NM sees the results.
-    iface = conf.get("blue_iface") or "wlan1"
+    iface = conf.get("blue_iface") or "wlan0"
     # Most passes scan only the protected networks' channels (a few hundred ms), so a
     # twin on the same channel shows up within seconds; every 4th pass sweeps everything.
     scan_mode.n = getattr(scan_mode, "n", 0) + 1
